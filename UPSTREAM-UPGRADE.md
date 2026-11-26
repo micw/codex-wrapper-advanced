@@ -1,4 +1,13 @@
-# Codex 0.169.1 / GPT-6.2 upgrade (2026-11-18)
+# Codex upstream upgrades
+
+## Codex 0.172.0 (2026-11-26)
+
+- [Latest stable CLI release](https://github.com/openai/codex/releases/tag/rust-v0.172.0) was published November 24, 2026. Its annotated tag resolves to commit `3d86e43b075adeba2193ec5c22ac92f55afd82e6`; the wrapper uses that pin, matching websocket fork revisions and catalogue client version `0.172.0`.
+- The [bundled catalogue](https://github.com/openai/codex/blob/3d86e43b075adeba2193ec5c22ac92f55afd82e6/codex-rs/models-manager/models.json) is unchanged from 0.169.1 on a parsed JSON comparison of all 14 model entries. It still includes GPT-6.2 Sol and Astra. Discovery at runtime comes from the authenticated backend, not the bundled catalogue.
+- The SDK supports `service_tiers[].description` and `default_service_tier` in discovery, and sends the priority service tier when requested and listed as supported. Catalogue descriptions are generic: the stock GPT-6.2 entries say “2x speed, increased usage.” The SDK's `x-codex-promo-message` is for a usage-limit error, not an account-specific Fast tooltip. The SDK's SSE completion does not expose an applied service tier; the wrapper does not infer one or a discount from the requested tier or credit amount.
+- The SDK added optional reasoning removal counts to completion events. The wrapper leaves its Wire completion shape unchanged.
+
+## Codex 0.169.1 / GPT-6.2 (2026-11-18)
 
 ## Verified upstream sources
 

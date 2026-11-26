@@ -197,6 +197,7 @@ pub fn to_wire(req: &ChatRequest) -> Result<StreamRequest, String> {
 
     Ok(StreamRequest {
         model: req.model.clone(),
+        model_options: Default::default(),
         input,
         instructions: (!instructions.is_empty()).then(|| instructions.join("\n\n")),
         tools,

@@ -204,6 +204,7 @@ async fn main() -> Result<()> {
 
             let request = StreamRequest {
                 model,
+                model_options: Default::default(),
                 input: user_input(&prompt),
                 instructions,
                 tools,

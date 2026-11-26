@@ -100,7 +100,11 @@ pub fn catalogue(models: &[Value]) -> Value {
     let mut entries = Vec::new();
     for model in models {
         let base = entry(model);
-        entries.push(base.clone());
+        let mut advertised = base.clone();
+        if let Some(options) = model_options(model) {
+            advertised["model_options"] = options;
+        }
+        entries.push(advertised);
         // Older variants are synthesized by existing consumers. Publish only the
         // newly requested Sol variant explicitly so they can discover it now.
         if base["id"] == "gpt-6.2-sol"
@@ -145,6 +149,175 @@ fn entry(model: &Value) -> Value {
                 .unwrap_or(true),
         },
     })
+}
+
+const PRIORITY: &str = "priority";
+
+/// The SDK only sends a service tier actually supported by the model.
+fn priority_tier(model: &Value) -> Option<&Value> {
+    model
+        .get("service_tiers")?
+        .as_array()?
+        .iter()
+        .find(|tier| tier.get("id").and_then(Value::as_str) == Some(PRIORITY))
+}
+
+fn long_context(model: &Value) -> Option<i64> {
+    let (default, max) = (context_default(model)?, context_max(model)?);
+    (default > 0 && max > default).then_some(max)
+}
+
+fn model_options(model: &Value) -> Option<Value> {
+    let mut options = Vec::new();
+    if let Some(tier) = priority_tier(model) {
+        let default = if model.get("default_service_tier").and_then(Value::as_str) == Some(PRIORITY)
+        {
+            "fast"
+        } else {
+            "standard"
+        };
+        let mut fast = json!({"id": "fast", "name": "Fast"});
+        if let Some(description) = tier
+            .get("description")
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+        {
+            fast["description"] = json!(description);
+        }
+        options.push(
+            json!({"id": "speed", "name": "Speed", "default_value": default,
+            "values": [{"id": "standard", "name": "Standard"}, fast]}),
+        );
+    }
+    if long_context(model).is_some() {
+        options.push(
+            json!({"id": "context", "name": "Context", "default_value": "standard",
+            "values": [{"id": "standard", "name": "Standard"}, {"id": "long", "name": "Long"}]}),
+        );
+    }
+    (!options.is_empty()).then_some(json!(options))
+}
+
+/// Typed wrapper interpretation of generic Wire choices. No caller-controlled
+/// tier string is ever copied into the upstream request.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ModelSelections {
+    fast: bool,
+    long: bool,
+}
+
+impl ModelSelections {
+    pub fn parse(
+        options: &std::collections::BTreeMap<String, String>,
+    ) -> Result<Self, &'static str> {
+        let mut selected = Self::default();
+        for (key, value) in options {
+            match (key.as_str(), value.as_str()) {
+                ("speed" | "context", "standard") => {}
+                ("speed", "fast") => selected.fast = true,
+                ("context", "long") => selected.long = true,
+                ("speed", _) => {
+                    return Err("Invalid model_options.speed; expected standard or fast");
+                }
+                ("context", _) => {
+                    return Err("Invalid model_options.context; expected standard or long");
+                }
+                _ => return Err("Unknown model_options key"),
+            }
+        }
+        Ok(selected)
+    }
+
+    pub fn needs_catalogue(&self) -> bool {
+        self.fast || self.long
+    }
+
+    pub fn validate(&self, slug: &str, models: &[Value]) -> Result<(), &'static str> {
+        let model = models
+            .iter()
+            .find(|m| m.get("slug").and_then(Value::as_str) == Some(slug))
+            .ok_or("Model is not in the upstream catalogue for model_options validation")?;
+        if self.fast && priority_tier(model).is_none() {
+            return Err("Fast speed is not supported for this model");
+        }
+        if self.long && long_context(model).is_none() {
+            return Err("Long context is not supported for this model");
+        }
+        Ok(())
+    }
+
+    pub fn service_tier(&self) -> Option<&'static str> {
+        self.fast.then_some(PRIORITY)
+    }
+}
+
+#[cfg(test)]
+mod model_option_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn wire_options_respect_catalogue_defaults_and_leave_alias_unchanged() {
+        let mut sol = json!({"slug":"gpt-6.2-sol", "context_window":500_000,
+            "max_context_window":872_000, "visibility":"list",
+            "service_tiers":[{"id":"priority", "description":"2x speed, increased usage"}]});
+        assert_eq!(
+            catalogue(&[sol.clone()])["models"][0]["model_options"][0]["default_value"],
+            "standard"
+        );
+        sol["default_service_tier"] = json!("priority");
+        let projected = catalogue(&[sol.clone()]);
+        assert_eq!(
+            projected["models"][0]["model_options"],
+            json!([
+                {"id":"speed", "name":"Speed", "default_value":"fast", "values":[
+                    {"id":"standard", "name":"Standard"},
+                    {"id":"fast", "name":"Fast", "description":"2x speed, increased usage"}]},
+                {"id":"context", "name":"Context", "default_value":"standard", "values":[
+                    {"id":"standard", "name":"Standard"}, {"id":"long", "name":"Long"}]}
+            ])
+        );
+        assert_eq!(projected["models"][1]["id"], "gpt-6.2-sol:long");
+        assert!(projected["models"][1].get("model_options").is_none());
+        assert!(
+            openai_list(&[sol])["data"][0]
+                .get("model_options")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn wire_option_validation_rejects_unknown_and_unavailable_choices() {
+        let selectable = json!({"slug":"selectable", "context_window":100,
+            "max_context_window":200, "service_tiers":[{"id":"priority"}]});
+        let unavailable = json!({"slug":"unavailable", "context_window":200, "max_context_window":200,
+            "default_service_tier":"priority", "additional_speed_tiers":["fast"],
+            "service_tiers":[{"id":"flex"}]});
+        assert!(
+            catalogue(&[unavailable.clone()])["models"][0]
+                .get("model_options")
+                .is_none()
+        );
+        let models = [selectable, unavailable];
+        let selections = |key: &str, value: &str| {
+            ModelSelections::parse(&BTreeMap::from([(key.into(), value.into())]))
+        };
+        for (key, value) in [("speed", "fast"), ("context", "long")] {
+            let selection = selections(key, value).unwrap();
+            assert!(selection.needs_catalogue());
+            assert!(selection.validate("selectable", &models).is_ok());
+            assert!(selection.validate("unavailable", &models).is_err());
+            assert!(selection.validate("unknown", &models).is_err());
+        }
+        assert!(!selections("speed", "standard").unwrap().needs_catalogue());
+        for (key, value) in [
+            ("tier", "priority"),
+            ("speed", "priority"),
+            ("context", "large"),
+        ] {
+            assert!(selections(key, value).is_err());
+        }
+    }
 }
 
 /// Advertise only declared modalities supported by the wrapper's input contract.

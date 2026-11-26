@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Advertise generic per-model Wire options and validate explicit Fast and Long selections. Fast requests the upstream priority tier when advertised; Long selects a caller-side budget. Preserve legacy model aliases and OpenAI request behavior.
+- Update the upstream Codex pin and default catalogue client version to stable 0.172.0, with matching websocket dependencies.
+
 ## 1.12.2
 
 - Add `gpt-6.2-sol:long` to `/v1/models` with the official pinned Codex catalogue's declared 872,000-token maximum; the base model keeps its declared 500,000-token default. These are provider metadata, not a new live wrapper measurement.

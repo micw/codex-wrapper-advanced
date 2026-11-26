@@ -157,6 +157,7 @@ pub fn to_wire(req: &ResponsesRequest) -> Result<StreamRequest, String> {
 
     Ok(StreamRequest {
         model: req.model.clone(),
+        model_options: Default::default(),
         input,
         instructions: req.instructions.clone(),
         tools: accepted_tools(req)?,

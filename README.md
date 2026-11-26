@@ -88,7 +88,7 @@ Zwei Stolpersteine, beide schon gelöst, aber wartungsrelevant:
   OpenAIs `tokio-tungstenite`-Fork hat. Ohne den Block scheitert schon die
   Abhängigkeitsauflösung.
 - **Toolchain:** upstream declares Rust 1.95.0. The wrapper's container uses
-  Rust 1.99.1; the 0.169.1 upgrade is tested with that same version. Building
+  Rust 1.99.1; the current upstream pin is tested with that same version. Building
   from this directory does not automatically apply a sibling's toolchain file.
   Use `cargo build --locked` after checking out the exact commit in `CODEX_REV`;
   a shallow clone of today's default branch is not the pinned source.
@@ -184,7 +184,7 @@ mit dem Verhalten überein. Beides gehört nicht in den Vertrag eines Konsumente
 Raw backend model metadata is available through the `models` CLI command;
 `/wire/v1/models` always returns the wrapper projection.
 
-Die Modellabfrage sendet standardmäßig `client_version=0.169.1`. Diese Kennung
+Die Modellabfrage sendet standardmäßig `client_version=0.172.0`. Diese Kennung
 ist in `DEFAULT_CLIENT_VERSION` gepinnt und muss bei neuen Modell-Releases mit
 dem aktuellen Codex-Release abgeglichen werden. Die eingebundenen Codex-Crates
 bleiben auf dem in `CODEX_REV` gepinnten Stand. Für eine gezielte Prüfung
@@ -215,6 +215,32 @@ akzeptiert `/wire/v1/models` auch `?client_version=...`.
 **`id` und `model` sind getrennt**, auch wenn sie hier gleich sind: `id` ist der
 Schlüssel, den ein Konsument wählt, `model` der Name, der ans Backend geht. Auf
 der OpenAI-Oberfläche laufen sie auseinander (s.u.).
+
+#### Model options
+
+Base model entries may advertise `model_options`, an array of option descriptors.
+Each has an `id`, `name`, `default_value` (a value ID), and `values` with `id`,
+`name`, and optionally `description`. For example:
+
+```json
+{"id":"speed","name":"Speed","default_value":"standard","values":[{"id":"standard","name":"Standard"},{"id":"fast","name":"Fast","description":"2x speed, increased usage"}]}
+```
+
+Send choices in `POST /wire/v1/responses` as an optional map, for example
+`"model_options": {"speed":"fast", "context":"long"}`. Fast is advertised only
+for models with upstream `priority` support and requests `service_tier: "priority"`.
+If the catalogue designates priority as the default, the descriptor defaults to
+`fast`. Omitting the field (or choosing `standard`) sends no tier override, as in
+the Codex SDK. Descriptions describe catalogue capabilities, not account pricing,
+credit discounts, or confirmation of the service tier applied to a response.
+
+Long uses `max_context_length` as the caller's input budget, rather than
+`default_context_length`; the wrapper sends no upstream context field. The two
+options can be combined. Unknown option keys/values and unsupported Fast/Long
+selections are rejected with HTTP 400 before the turn starts. Explicit Fast/Long
+are checked against the authenticated catalogue at the wrapper's default client
+version. Existing requests without options, legacy `:long` IDs and the OpenAI
+surfaces remain compatible.
 
 #### Supported input modalities
 

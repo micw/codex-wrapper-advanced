@@ -116,6 +116,9 @@ pub enum Event {
 #[derive(Debug, Clone, Deserialize)]
 pub struct StreamRequest {
     pub model: String,
+    /// Selections by model option ID; omitted options keep their defaults.
+    #[serde(default)]
+    pub model_options: std::collections::BTreeMap<String, String>,
     /// Ready-made `input` items of the Responses API. The caller builds them; no
     /// translation happens here.
     pub input: Vec<serde_json::Value>,

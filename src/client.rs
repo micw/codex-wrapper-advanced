@@ -268,6 +268,13 @@ pub fn effective_cache_key(req: &StreamRequest) -> String {
 /// omitted rather than set to `null`: "no system prompt" is a different statement
 /// from "empty system prompt".
 pub fn build_body(req: &StreamRequest) -> Value {
+    build_body_with_selections(req, &crate::models::ModelSelections::default())
+}
+
+fn build_body_with_selections(
+    req: &StreamRequest,
+    selections: &crate::models::ModelSelections,
+) -> Value {
     let mut body = json!({
         "model": req.model,
         "input": req.input,
@@ -284,6 +291,9 @@ pub fn build_body(req: &StreamRequest) -> Value {
     });
 
     let map = body.as_object_mut().expect("object");
+    if let Some(tier) = selections.service_tier() {
+        map.insert("service_tier".to_string(), json!(tier));
+    }
     if let Some(instructions) = &req.instructions {
         map.insert("instructions".to_string(), json!(instructions));
     }
@@ -345,6 +355,14 @@ impl std::fmt::Display for UpstreamError {
 impl std::error::Error for UpstreamError {}
 
 impl UpstreamError {
+    fn invalid_model_options(message: &'static str) -> Self {
+        Self {
+            status: Some(400),
+            message: message.into(),
+            body: None,
+        }
+    }
+
     pub(crate) fn local(message: impl Into<String>) -> Self {
         Self {
             status: None,
@@ -460,7 +478,15 @@ impl Client {
         // therefore share a cache entry, which is right: the requests are
         // identical.
         req.model = crate::models::wire_model(&req.model).to_string();
-        let body = build_body(&req);
+        let selections = crate::models::ModelSelections::parse(&req.model_options)
+            .map_err(UpstreamError::invalid_model_options)?;
+        if selections.needs_catalogue() {
+            let models = self.models(crate::DEFAULT_CLIENT_VERSION).await?;
+            selections
+                .validate(&req.model, &models)
+                .map_err(UpstreamError::invalid_model_options)?;
+        }
+        let body = build_body_with_selections(&req, &selections);
         let mut headers = HeaderMap::new();
         headers.extend(codex_api::build_session_headers(
             Some(effective_cache_key(&req)),
@@ -697,6 +723,7 @@ fn map_one(event: ResponseEvent, slot: &ServerModelSlot) -> Vec<Event> {
             token_usage,
             usage_metadata,
             end_turn,
+            ..
         } => vec![Event::Done {
             response_id: Some(response_id),
             // `end_turn: None` means "the provider says nothing about it". We
@@ -795,6 +822,7 @@ mod tests {
     fn request(input: Vec<Value>) -> StreamRequest {
         StreamRequest {
             model: "gpt-5.6-sol".into(),
+            model_options: Default::default(),
             input,
             instructions: Some("You are a code reviewer.".into()),
             tools: Some(json!([{ "type": "function", "name": "read_file" }])),
@@ -948,6 +976,40 @@ mod tests {
     }
 
     #[test]
+    fn wire_selections_only_add_priority_for_fast() {
+        let base =
+            json!({"model":"gpt-6.2-sol", "input":[], "effort":"high", "session_id":"session"});
+        let decode = |options: Value| {
+            let mut body = base.clone();
+            body["model_options"] = options;
+            serde_json::from_value::<StreamRequest>(body)
+        };
+        let default = build_body(&serde_json::from_value(base.clone()).unwrap());
+        for options in [
+            json!({}),
+            json!({"speed":"standard", "context":"standard"}),
+            json!({"context":"long"}),
+        ] {
+            let req = decode(options).unwrap();
+            let selections = crate::models::ModelSelections::parse(&req.model_options).unwrap();
+            assert_eq!(build_body_with_selections(&req, &selections), default);
+        }
+        let req = decode(json!({"speed":"fast","context":"long"})).unwrap();
+        let selections = crate::models::ModelSelections::parse(&req.model_options).unwrap();
+        let mut expected = default;
+        expected["service_tier"] = json!("priority");
+        assert_eq!(build_body_with_selections(&req, &selections), expected);
+        for options in [
+            json!(null),
+            json!([]),
+            json!({"speed":true}),
+            json!({"context":null}),
+        ] {
+            assert!(decode(options).is_err());
+        }
+    }
+
+    #[test]
     fn completed_response_preserves_exact_credit_amount() {
         let events = map_one(
             ResponseEvent::Completed {
@@ -958,6 +1020,7 @@ mod tests {
                     metadata: None,
                 }),
                 end_turn: Some(true),
+                reasoning_removals: Default::default(),
             },
             &ServerModelSlot::default(),
         );
