@@ -1,5 +1,13 @@
 # Codex upstream upgrades
 
+## Codex 0.177.4 / GPT-6.3 Astra (2026-12-13)
+
+- [Stable CLI tag `rust-v0.177.4`](https://github.com/openai/codex/releases/tag/rust-v0.177.4) resolves to `50c90d2e9294930c2a5ee77eb106498f1e2a096e` (annotated tag object `14cc20e95e9a22439fdd9a5ae1a52a6b3269263e`). The wrapper uses that source and sends `client_version=0.177.4` by default. Both websocket fork pins match upstream and are unchanged. The regenerated lockfile uses the five existing direct path dependencies, without `codex-core`. The upstream pin now also declares Rust 1.99.1, matching the wrapper build toolchain.
+- The [bundled catalogue](https://github.com/openai/codex/blob/50c90d2e9294930c2a5ee77eb106498f1e2a096e/codex-rs/models-manager/models.json) lists `gpt-6.3-astra` with minimum client version `0.177.0`. Authenticated discovery is authoritative: two account catalogues exposed Astra at `0.177.4` but not at `0.172.0`. Both declared 272,000 default / 872,000 maximum context, with different reasoning defaults (`medium` and `low`). The wrapper preserves those declarations and offers the generic `context=long` budget when advertised; neither a new alias nor an upstream context field is needed.
+- Astra declares `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, and `persistent`. The projections preserve `low` through `max`, do not synthesize `none` for Astra, and omit `ultra` and `persistent` (Codex agent delegation and persistent-session behavior). Offline fixtures reproduce both observed defaults. Request transport and the default request model are unchanged.
+- In a pre-release test through the previous wrapper, direct requests for `gpt-6.3-astra` completed with 7,341, 300,455, 793,198, and 871,508 reported input tokens (871,532 total tokens for the largest turn). Each returned all three position markers and ended the turn. No context field was sent, and the backend did not report the resolved model. These results validate the tested request shapes, not a universal usable input limit.
+- The wrapper release version and Git tag are `1.13.0` (no `v` prefix, consistent with prior wrapper releases). Pushing a wrapper tag triggers the image publishing workflow.
+
 ## Codex 0.172.0 (2026-11-26)
 
 - [Latest stable CLI release](https://github.com/openai/codex/releases/tag/rust-v0.172.0) was published November 24, 2026. Its annotated tag resolves to commit `3d86e43b075adeba2193ec5c22ac92f55afd82e6`; the wrapper uses that pin, matching websocket fork revisions and catalogue client version `0.172.0`.

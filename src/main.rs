@@ -95,7 +95,7 @@ enum Command {
         #[arg(long, default_value = DEFAULT_MODEL)]
         model: String,
 
-        /// Reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`, `ultra`).
+        /// Model-specific reasoning effort (for example `low`, `medium`, `high`, `xhigh`, `max`).
         /// Without it the backend picks its own; the thinking summary comes
         /// either way.
         #[arg(long)]

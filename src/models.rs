@@ -23,38 +23,23 @@
 use serde_json::Value;
 use serde_json::json;
 
-/// Reasoning levels the catalogue advertises that the API then rejects.
-///
-/// Measured 2026-08-27 against `gpt-5.6-{sol,terra,luna}`: `ultra` is listed for
-/// sol and terra, and every request carrying it comes back
-/// `400 Invalid value: 'ultra'` — on luna too, which does not even advertise it.
-/// Passing it on would put a value into a picker that cannot be picked.
-const REJECTED_REASONING_LEVELS: &[&str] = &["ultra"];
+/// Codex agent modes that the wrapper cannot provide. Ultra uses automatic task
+/// delegation; Persistent relies on the Codex runtime to keep working across turns.
+fn is_projected_reasoning_level(level: &str) -> bool {
+    !matches!(level, "ultra" | "persistent")
+}
 
-/// Accepted by the API but missing from `supported_reasoning_levels`.
-///
-/// Measured 2026-09-24: Sol and Luna take `none` and switch reasoning off
-/// (`reasoning_output_tokens: 0`). It is the one level a caller cannot otherwise
-/// reach, and the fastest one.
-///
-/// Deliberately not added: `minimal`. The backend names it in its generic error
-/// message but answers `Unsupported value: 'minimal' is not supported with the
-/// 'gpt-5.6-sol' model` for these models.
-const UNADVERTISED_REASONING_LEVEL: &str = "none";
+const NONE: &str = "none";
 
-/// Models that reject [`UNADVERTISED_REASONING_LEVEL`].
-///
-/// `gpt-6.1-sol` rejects `none` as of 2026-10-06. Keyed by slug because no
-/// catalogue capability describes support for disabling reasoning.
-// New releases must not inherit a measured capability from older models.
-// GPT-6.2's bundled catalogue advertises low through ultra, not none. Honour
-// an explicitly advertised none in the future, but do not synthesize it here.
-const NONE_UNSUPPORTED_MODELS: &[&str] = &[
+/// Don't extend the legacy synthetic `none` choice to these models. An explicit
+/// catalogue declaration always takes precedence over this compatibility rule.
+const NO_SYNTHETIC_NONE: &[&str] = &[
     "gpt-6-astra",
     "gpt-6.1-sol",
     "gpt-5.3-codex-spark",
     "gpt-6.2-sol",
     "gpt-6.2-astra",
+    "gpt-6.3-astra",
 ];
 
 /// Caps on `max_context_window` where the catalogue over-promises.
@@ -141,7 +126,8 @@ fn entry(model: &Value) -> Value {
         "max_context_length": context_max(model),
         "reasoning": {
             "levels": reasoning_levels(model),
-            "default": model.get("default_reasoning_level").and_then(Value::as_str),
+            "default": model.get("default_reasoning_level").and_then(Value::as_str)
+                .filter(|level| is_projected_reasoning_level(level)),
             // Absent means supported: only the one model that cannot says so.
             "summary_supported": model
                 .get("supports_reasoning_summary_parameter")
@@ -294,7 +280,7 @@ mod model_option_tests {
             "default_service_tier":"priority", "additional_speed_tiers":["fast"],
             "service_tiers":[{"id":"flex"}]});
         assert!(
-            catalogue(&[unavailable.clone()])["models"][0]
+            catalogue(std::slice::from_ref(&unavailable))["models"][0]
                 .get("model_options")
                 .is_none()
         );
@@ -363,31 +349,20 @@ pub fn reasoning_levels(model: &Value) -> Vec<&str> {
         .get("slug")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let advertised: Vec<&str> = model
+    let mut supported: Vec<_> = model
         .get("supported_reasoning_levels")
         .and_then(Value::as_array)
-        .map(|entries| {
-            entries
-                .iter()
-                .filter_map(|entry| entry.get("effort").and_then(Value::as_str))
-                .collect()
-        })
-        .unwrap_or_default();
-    if advertised.is_empty() {
-        // A model that advertises nothing keeps advertising nothing: `none` on
-        // its own would be an invention.
-        return Vec::new();
-    }
-    let takes_none = !NONE_UNSUPPORTED_MODELS.contains(&slug);
-    takes_none
-        .then_some(UNADVERTISED_REASONING_LEVEL)
         .into_iter()
-        .chain(
-            advertised
-                .into_iter()
-                .filter(|level| !REJECTED_REASONING_LEVELS.contains(level)),
-        )
-        .collect()
+        .flatten()
+        .filter_map(|entry| entry.get("effort").and_then(Value::as_str))
+        .filter(|level| is_projected_reasoning_level(level))
+        .collect();
+    // Never invent a choice for a model with no supported levels. Preserve the
+    // backend's order and avoid duplicating `none` if it is already declared.
+    if !supported.is_empty() && !NO_SYNTHETIC_NONE.contains(&slug) && !supported.contains(&NONE) {
+        supported.insert(0, NONE);
+    }
+    supported
 }
 
 /// Does this model get a `:long` entry, and is there anything to gain?
@@ -608,6 +583,95 @@ mod tests {
                 assert_eq!(wire_model("gpt-6.2-sol:long"), wire_model(slug));
             }
             assert_eq!(wire_model(slug), slug);
+        }
+    }
+
+    #[test]
+    fn six_three_astra_projects_catalogue_defaults_and_generic_long() {
+        // Minimal upstream-shaped fixtures reproducing the two observed defaults;
+        // fields unrelated to the projection (including prompts) are omitted.
+        for (fixture, default) in [
+            (
+                include_str!("../fixtures/models-01774-astra-medium.json"),
+                "medium",
+            ),
+            (
+                include_str!("../fixtures/models-01774-astra-low.json"),
+                "low",
+            ),
+        ] {
+            let models: Vec<Value> = serde_json::from_str(fixture).unwrap();
+            let wire = catalogue(&models);
+            let list = openai_list(&models);
+            let slug = "gpt-6.3-astra";
+            let entry = find(&wire["models"], slug).unwrap();
+            let levels = json!(["low", "medium", "high", "xhigh", "max"]);
+            assert_eq!(entry["model"], slug);
+            assert_eq!(entry["hidden"], false);
+            assert_eq!(entry["default_context_length"], 272_000);
+            assert_eq!(entry["max_context_length"], 872_000);
+            assert_eq!(entry["input_modalities"], json!(["text", "image"]));
+            assert_eq!(entry["reasoning"]["levels"], levels);
+            assert_eq!(entry["reasoning"]["default"], default);
+            assert_eq!(
+                entry["model_options"],
+                json!([
+                    {"id":"speed", "name":"Speed", "default_value":"standard", "values":[
+                        {"id":"standard", "name":"Standard"},
+                        {"id":"fast", "name":"Fast", "description":"2x speed, increased usage"}]},
+                    {"id":"context", "name":"Context", "default_value":"standard", "values":[
+                        {"id":"standard", "name":"Standard"}, {"id":"long", "name":"Long"}]}
+                ])
+            );
+            let selections = ModelSelections::parse(&std::collections::BTreeMap::from([
+                ("context".into(), "long".into()),
+                ("speed".into(), "fast".into()),
+            ]))
+            .unwrap();
+            assert!(selections.validate(slug, &models).is_ok());
+            assert_eq!(selections.service_tier(), Some("priority"));
+
+            let openai = find(&list["data"], slug).unwrap();
+            assert_eq!(openai["context_length"], 272_000);
+            assert_eq!(openai["reasoning_levels"], levels);
+            assert!(find(&wire["models"], "gpt-6.3-astra:long").is_none());
+            assert!(find(&list["data"], "gpt-6.3-astra:long").is_none());
+        }
+    }
+
+    #[test]
+    fn six_three_astra_does_not_invent_headroom() {
+        let models = [json!({"slug":"gpt-6.3-astra", "context_window":272_000})];
+        let wire = catalogue(&models);
+        let entry = &wire["models"][0];
+        assert_eq!(entry["max_context_length"], 272_000);
+        assert!(entry.get("model_options").is_none());
+        let selection = ModelSelections::parse(&std::collections::BTreeMap::from([(
+            "context".into(),
+            "long".into(),
+        )]))
+        .unwrap();
+        assert!(selection.validate("gpt-6.3-astra", &models).is_err());
+    }
+
+    #[test]
+    fn reasoning_projection_preserves_explicit_none_and_drops_runtime_modes() {
+        for slug in ["gpt-6.3-astra", "gpt-6-sol"] {
+            for runtime_only in ["ultra", "persistent"] {
+                let mut model = json!({
+                    "slug": slug,
+                    "supported_reasoning_levels": [{"effort": runtime_only}],
+                    "default_reasoning_level": runtime_only,
+                });
+                let projected = &catalogue(std::slice::from_ref(&model))["models"][0];
+                assert_eq!(projected["reasoning"]["levels"], json!([]));
+                assert_eq!(projected["reasoning"]["default"], Value::Null);
+
+                model["supported_reasoning_levels"] = json!([
+                    {"effort": "low"}, {"effort": "none"}, {"effort": runtime_only},
+                ]);
+                assert_eq!(reasoning_levels(&model), ["low", "none"]);
+            }
         }
     }
 

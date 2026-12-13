@@ -155,7 +155,7 @@ weil `wire::Event` sich noch bewegt.
 ### Womit spreche ich? — `/wire/v1/info`
 
 ```json
-{ "service": "codex-api-wrapper", "version": "1.12.2" }
+{ "service": "codex-api-wrapper", "version": "1.13.0" }
 ```
 
 Mehr nicht, und das ist Absicht:
@@ -184,7 +184,7 @@ mit dem Verhalten überein. Beides gehört nicht in den Vertrag eines Konsumente
 Raw backend model metadata is available through the `models` CLI command;
 `/wire/v1/models` always returns the wrapper projection.
 
-Die Modellabfrage sendet standardmäßig `client_version=0.172.0`. Diese Kennung
+Die Modellabfrage sendet standardmäßig `client_version=0.177.4`. Diese Kennung
 ist in `DEFAULT_CLIENT_VERSION` gepinnt und muss bei neuen Modell-Releases mit
 dem aktuellen Codex-Release abgeglichen werden. Die eingebundenen Codex-Crates
 bleiben auf dem in `CODEX_REV` gepinnten Stand. Für eine gezielte Prüfung
@@ -235,7 +235,9 @@ the Codex SDK. Descriptions describe catalogue capabilities, not account pricing
 credit discounts, or confirmation of the service tier applied to a response.
 
 Long uses `max_context_length` as the caller's input budget, rather than
-`default_context_length`; the wrapper sends no upstream context field. The two
+`default_context_length`; the wrapper sends no upstream context field. For
+GPT-6.3 Astra, the authenticated catalogue has reported 272,000 for Standard and
+872,000 for Long. Astra uses the generic option, with no new `:long` alias. The two
 options can be combined. Unknown option keys/values and unsupported Fast/Long
 selections are rejected with HTTP 400 before the turn starts. Explicit Fast/Long
 are checked against the authenticated catalogue at the wrapper's default client
@@ -290,11 +292,13 @@ haben `max == default`, also keinen Spielraum.
 
 #### Reasoning
 
-`reasoning.levels` ist die **korrigierte** Liste, nicht die des Katalogs — `ultra`
-entfernt, `none` ergänzt außer bei `gpt-6-astra` und `gpt-6.1-sol` (Messdaten unter
-„OpenAI-kompatibel"). `default` ist der Vorgabewert des
-Backends und bleibt unangetastet; er kann außerhalb von `levels` liegen, wenn das
-Backend seine eigene Liste verletzt.
+`reasoning.levels` omits `ultra` (automatic task delegation) and `persistent`
+(long-running Codex sessions) because the wrapper does not run the Codex agent
+runtime. It does not synthesize `none` for GPT-6.3 Astra, but preserves `none`
+when the catalogue explicitly lists it. `reasoning.default` reflects the backend
+value, including different defaults across accounts, unless the backend sets a
+runtime-only mode, in which case it is `null`. This filters discovery metadata;
+it does not change reasoning effort in requests.
 
 #### Was gefiltert wird und was nicht
 
@@ -378,19 +382,11 @@ Ein 872k-Turn kostet übrigens rund das Dreifache eines 272k-Turns an Kontingent
 ~250 statt ~800 Turns pro Woche (MESSUNGEN.md §16.5). Die Variante weist eine
 Fähigkeit aus; ob man sie ausreizt, bleibt eine Budgetentscheidung des Clients.
 
-**`reasoning_levels` wird korrigiert, nicht durchgereicht.** Der Katalog des
-Backends widerspricht seiner eigenen Prüfung, und zwar in beide Richtungen:
-`ultra` steht bei `gpt-6-astra` und `gpt-6-sol` in `supported_reasoning_levels`,
-jeder Request damit bekommt `400 Invalid value: 'ultra'` — zuletzt direkt am
-Subscription-Endpoint am 2026-09-24 gemessen. Umgekehrt fehlt `none`, das bei Sol
-und Luna angenommen wird und das Denken abschaltet (`reasoning_output_tokens: 0`). Ein Modellwähler, der
-sich direkt aus dem Katalog speist, böte also einen Wert an, der nicht wählbar
-ist, und verschwiege den schnellsten. Deshalb fliegt `ultra` raus und `none`
-kommt dazu — letzteres **außer bei `gpt-6-astra` und `gpt-6.1-sol`**, die
-`none` nachweislich ablehnen. Alle drei Listen stehen als Konstante mit Messdatum
-in [src/models.rs](src/models.rs). Nicht ergänzt wird `minimal` — das Backend nennt
-es in seiner allgemeinen Fehlermeldung, lehnt es für diese Modelle aber
-ausdrücklich ab.
+**`reasoning_levels` uses the same filtering as Wire discovery.** The wrapper
+omits `ultra` and `persistent`. It retains the historical synthetic `none` choice
+where applicable for compatibility: Sol and Luna accepted it with zero reasoning
+tokens in earlier tests. It does not invent `none` for GPT-6.3 Astra or the other
+exceptions listed in [src/models.rs](src/models.rs), and never invents `minimal`.
 
 **`context_length`** ist der korrigierte `max_context_length` aus dem
 Wire-Katalog für `:long`-Einträge und `default_context_length` für die

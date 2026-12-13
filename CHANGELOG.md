@@ -1,9 +1,10 @@
 # Changelog
 
-## Unreleased
+## 1.13.0
 
+- Upgrade the pinned Codex crates and default catalogue client version to stable 0.177.4. Refresh the lockfile against that source; the upstream websocket fork revisions are unchanged.
 - Advertise generic per-model Wire options and validate explicit Fast and Long selections. Fast requests the upstream priority tier when advertised; Long selects a caller-side budget. Preserve legacy model aliases and OpenAI request behavior.
-- Update the upstream Codex pin and default catalogue client version to stable 0.172.0, with matching websocket dependencies.
+- Discover GPT-6.3 Astra from the authenticated catalogue. Preserve the catalogue's reasoning default and 272,000-token Standard / 872,000-token Long budgets where declared. Do not invent `none` for Astra or advertise Codex's runtime-only `ultra` and `persistent` modes. Add offline catalogue regressions for both observed reasoning defaults.
 
 ## 1.12.2
 
