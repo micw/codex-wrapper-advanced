@@ -1071,7 +1071,7 @@ dependencies = [
 
 [[package]]
 name = "codex-api-wrapper"
-version = "1.13.0"
+version = "1.13.1"
 dependencies = [
  "anyhow",
  "axum",

@@ -240,9 +240,15 @@ GPT-6.3 Astra, the authenticated catalogue has reported 272,000 for Standard and
 872,000 for Long. Astra uses the generic option, with no new `:long` alias. The two
 options can be combined. Unknown option keys/values and unsupported Fast/Long
 selections are rejected with HTTP 400 before the turn starts. Explicit Fast/Long
-are checked against the authenticated catalogue at the wrapper's default client
-version. Existing requests without options, legacy `:long` IDs and the OpenAI
-surfaces remain compatible.
+are checked against the server's last valid authenticated catalogue at its default
+client version. The server refreshes it at startup and every five minutes without
+waiting in generation requests. Failed refreshes preserve the cached catalogue;
+Linux restores the account-scoped snapshot from `CODEX_WRAPPER_HOME` on restart.
+Before the first successful load, explicit Fast/Long and the default model endpoints
+report that the catalogue is unavailable. Requests without options and legacy
+`:long` IDs do not require a catalogue. Explicit non-default client-version probes
+still fetch directly. The upstream catalogue response is bounded to 16 MiB by
+default (`CODEX_WRAPPER_CATALOG_MAX_BYTES`, maximum 64 MiB).
 
 #### Supported input modalities
 

@@ -153,8 +153,18 @@ pub async fn run(config: ServeConfig) -> Result<()> {
         ));
     }
 
+    let catalogue = Arc::new(crate::catalog_cache::CatalogCache::new(
+        auth::home()?.join("model-catalogue-v1.json"),
+    ));
+    let client = Client::with_auth_health(
+        manager.clone(),
+        auth_health.clone(),
+        catalogue,
+        crate::client::catalog_byte_limit()?,
+    );
+    let _catalogue_refresh = tokio::spawn(client.clone().refresh_catalogue_loop());
     let state = AppState {
-        client: Client::with_auth_health(manager.clone(), auth_health.clone()),
+        client,
         manager,
         auth_health,
         keys,
@@ -383,7 +393,16 @@ async fn models(
     if state.keys.authenticate(&headers).is_none() {
         return unauthorized();
     }
-    match state.client.models(&query.client_version).await {
+    let models = if query.client_version == crate::DEFAULT_CLIENT_VERSION {
+        state.client.cached_models().map(|(_, models)| models)
+    } else {
+        state
+            .client
+            .models(&query.client_version)
+            .await
+            .map(Arc::new)
+    };
+    match models {
         // Projected, not passed through: the raw objects carry ~17 KB of
         // instruction template each, and the catalogue contradicts the backend's
         // own behaviour in three measured places. See `crate::models`.
@@ -423,8 +442,8 @@ async fn openai_models(
     if state.keys.authenticate(&headers).is_none() {
         return unauthorized();
     }
-    match state.client.models(crate::DEFAULT_CLIENT_VERSION).await {
-        Ok(models) => Json(crate::models::openai_list(&models)).into_response(),
+    match state.client.cached_models() {
+        Ok((_, models)) => Json(crate::models::openai_list(&models)).into_response(),
         Err(err) => upstream_error(&err),
     }
 }

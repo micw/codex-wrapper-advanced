@@ -44,6 +44,7 @@ use serde_json::json;
 use crate::auth_recovery::AuthHealth;
 use crate::auth_recovery::AuthTracker;
 use crate::auth_recovery::run_with_unauthorized_recovery;
+use crate::catalog_cache::CatalogCache;
 use crate::limits::TurnLimits;
 use crate::wire::Event;
 use crate::wire::StreamRequest;
@@ -52,7 +53,37 @@ use crate::wire::Usage;
 /// Base URL of the subscription backend. `ResponsesClient` appends `responses`.
 const CHATGPT_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(900);
-const MAX_MODEL_CATALOG_BYTES: usize = 1024 * 1024;
+const DEFAULT_MODEL_CATALOG_BYTES: usize = 16 * 1024 * 1024;
+const CATALOG_TIMEOUT: Duration = Duration::from_secs(30);
+const CATALOG_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
+
+pub(crate) fn catalog_byte_limit() -> Result<usize> {
+    match std::env::var("CODEX_WRAPPER_CATALOG_MAX_BYTES") {
+        Ok(value) => {
+            let bytes = value
+                .parse::<usize>()
+                .ok()
+                .filter(|n| (1..=64 * 1024 * 1024).contains(n));
+            bytes.ok_or_else(|| {
+                anyhow::anyhow!("CODEX_WRAPPER_CATALOG_MAX_BYTES must be between 1 and 67108864")
+            })
+        }
+        Err(std::env::VarError::NotPresent) => Ok(DEFAULT_MODEL_CATALOG_BYTES),
+        Err(_) => bail!("CODEX_WRAPPER_CATALOG_MAX_BYTES is not valid UTF-8"),
+    }
+}
+
+fn catalog_scope(auth: &CodexAuth) -> Option<String> {
+    Some(
+        json!([
+            auth.get_account_id()?,
+            auth.get_chatgpt_user_id()?,
+            auth.account_plan_type().map(|plan| format!("{plan:?}")),
+            auth.is_fedramp_account()
+        ])
+        .to_string(),
+    )
+}
 
 #[path = "images_client.rs"]
 mod images;
@@ -68,6 +99,7 @@ mod images;
 struct ManagedChatGptAuth {
     manager: Arc<AuthManager>,
     tracker: AuthTracker,
+    catalog_scope: Option<String>,
 }
 
 fn apply_auth_headers(auth: &CodexAuth, headers: &mut HeaderMap) {
@@ -101,6 +133,15 @@ impl AuthProvider for ManagedChatGptAuth {
                 .await
                 .map_err(|error| AuthError::Build(error.to_string()))?
                 .ok_or_else(|| AuthError::Build("not signed in".to_string()))?;
+            if self
+                .catalog_scope
+                .as_ref()
+                .is_some_and(|expected| catalog_scope(&auth).as_ref() != Some(expected))
+            {
+                return Err(AuthError::Build(
+                    "Model catalogue account changed; request was not sent".to_string(),
+                ));
+            }
             self.tracker.record(&auth);
             // Preserve caller/session headers, but never retain stale credentials
             // from an earlier request or a different account.
@@ -442,6 +483,8 @@ pub struct Client {
     manager: Arc<AuthManager>,
     auth_health: Arc<AuthHealth>,
     transport: ReqwestTransport,
+    catalogue: Option<Arc<CatalogCache>>,
+    catalog_max_bytes: usize,
 }
 
 impl Client {
@@ -450,17 +493,23 @@ impl Client {
             manager,
             auth_health: Arc::new(AuthHealth::default()),
             transport: transport(),
+            catalogue: None,
+            catalog_max_bytes: DEFAULT_MODEL_CATALOG_BYTES,
         }
     }
 
     pub(crate) fn with_auth_health(
         manager: Arc<AuthManager>,
         auth_health: Arc<AuthHealth>,
+        catalogue: Arc<CatalogCache>,
+        catalog_max_bytes: usize,
     ) -> Self {
         Self {
             manager,
             auth_health,
             transport: transport(),
+            catalogue: Some(catalogue),
+            catalog_max_bytes,
         }
     }
 
@@ -480,11 +529,20 @@ impl Client {
         req.model = crate::models::wire_model(&req.model).to_string();
         let selections = crate::models::ModelSelections::parse(&req.model_options)
             .map_err(UpstreamError::invalid_model_options)?;
+        let mut validated_scope = None;
         if selections.needs_catalogue() {
-            let models = self.models(crate::DEFAULT_CLIENT_VERSION).await?;
-            selections
-                .validate(&req.model, &models)
-                .map_err(UpstreamError::invalid_model_options)?;
+            if self.catalogue.is_some() {
+                let (scope, models) = self.cached_models()?;
+                selections
+                    .validate(&req.model, &models)
+                    .map_err(UpstreamError::invalid_model_options)?;
+                validated_scope = Some(scope);
+            } else {
+                let models = self.models(crate::DEFAULT_CLIENT_VERSION).await?;
+                selections
+                    .validate(&req.model, &models)
+                    .map_err(UpstreamError::invalid_model_options)?;
+            }
         }
         let body = build_body_with_selections(&req, &selections);
         let mut headers = HeaderMap::new();
@@ -499,6 +557,7 @@ impl Client {
                 let auth: SharedAuthProvider = Arc::new(ManagedChatGptAuth {
                     manager: self.manager.clone(),
                     tracker,
+                    catalog_scope: validated_scope.clone(),
                 });
                 let seen = Arc::new(Mutex::new(None));
                 let client = ResponsesClient::new(
@@ -535,21 +594,87 @@ impl Client {
         Ok(futures::stream::iter(quota).chain(map_events(upstream)))
     }
 
-    /// The subscription's model list.
+    /// The server's default projected model list. Never waits for a refresh.
+    pub(crate) fn cached_models(&self) -> Result<(String, Arc<Vec<Value>>), UpstreamError> {
+        let unavailable = || {
+            UpstreamError::local(
+                "Model catalogue unavailable for the current account; waiting for background refresh",
+            )
+        };
+        let scope = self
+            .manager
+            .auth_cached()
+            .as_ref()
+            .and_then(catalog_scope)
+            .ok_or_else(unavailable)?;
+        let models = self
+            .catalogue
+            .as_ref()
+            .and_then(|cache| cache.get(&scope, crate::DEFAULT_CLIENT_VERSION))
+            .ok_or_else(unavailable)?;
+        Ok((scope, models))
+    }
+
+    /// Run one refresh at a time; requests only ever read the last good snapshot.
+    pub(crate) async fn refresh_catalogue_loop(self) {
+        let Some(cache) = &self.catalogue else { return };
+        cache.restore().await;
+        let mut interval = tokio::time::interval(CATALOG_REFRESH_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            interval.tick().await;
+            let result = tokio::time::timeout(CATALOG_TIMEOUT, async {
+                let auth = crate::auth::current_auth(&self.manager).await?;
+                let scope = catalog_scope(&auth)
+                    .ok_or_else(|| anyhow::anyhow!("No subscription account identity"))?;
+                let models = self
+                    .fetch_models(crate::DEFAULT_CLIENT_VERSION, Some(scope.clone()))
+                    .await?;
+                Ok::<_, anyhow::Error>((scope, models))
+            })
+            .await;
+            match result {
+                Ok(Ok((scope, models))) => {
+                    if cache
+                        .publish(scope, crate::DEFAULT_CLIENT_VERSION.to_string(), models)
+                        .await
+                        .is_err()
+                    {
+                        eprintln!("Model catalogue could not be validated or persisted");
+                    }
+                }
+                // Do not log upstream bodies, catalogue metadata or credentials.
+                _ => eprintln!("Model catalogue refresh failed; retaining last valid snapshot"),
+            }
+        }
+    }
+
+    /// Direct diagnostic catalogue request, preserving explicit client version probes.
     pub async fn models(&self, client_version: &str) -> Result<Vec<Value>, UpstreamError> {
+        tokio::time::timeout(CATALOG_TIMEOUT, self.fetch_models(client_version, None))
+            .await
+            .map_err(|_| UpstreamError::local("Model catalogue fetch timed out"))?
+    }
+
+    async fn fetch_models(
+        &self,
+        client_version: &str,
+        scope: Option<String>,
+    ) -> Result<Vec<Value>, UpstreamError> {
         let transport = self.transport.clone();
         let models = run_with_unauthorized_recovery(&self.manager, &self.auth_health, |tracker| {
             let provider = provider();
             let auth: SharedAuthProvider = Arc::new(ManagedChatGptAuth {
                 manager: self.manager.clone(),
                 tracker,
+                catalog_scope: scope.clone(),
             });
             let client = codex_api::ModelsClient::new(transport.clone(), provider.clone(), auth);
             let url =
                 codex_api::ModelsClient::<ReqwestTransport>::request_url(&provider, client_version);
             async move {
                 let (models, _etag) = client
-                    .list_models(url, HeaderMap::new(), Some(MAX_MODEL_CATALOG_BYTES))
+                    .list_models(url, HeaderMap::new(), Some(self.catalog_max_bytes))
                     .await
                     .map_err(UpstreamError::from)?;
                 Ok(models)
@@ -765,6 +890,7 @@ pub async fn raw_stream(
     let auth = ManagedChatGptAuth {
         manager,
         tracker: AuthTracker::default(),
+        catalog_scope: None,
     };
 
     let mut request = provider.build_request(Method::POST, "responses");

@@ -230,7 +230,14 @@ fn state(keys: crate::listen::ApiKeys) -> AppState {
     );
     let auth_health = Arc::new(AuthHealth::default());
     AppState {
-        client: Client::with_auth_health(manager.clone(), auth_health.clone()),
+        client: Client::with_auth_health(
+            manager.clone(),
+            auth_health.clone(),
+            Arc::new(crate::catalog_cache::CatalogCache::new(
+                std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()),
+            )),
+            16 * 1024 * 1024,
+        ),
         manager,
         auth_health,
         keys,

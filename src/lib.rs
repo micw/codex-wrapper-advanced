@@ -31,6 +31,7 @@
 
 pub mod auth;
 mod auth_recovery;
+mod catalog_cache;
 pub mod client;
 pub mod limits;
 pub mod listen;

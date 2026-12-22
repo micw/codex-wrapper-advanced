@@ -36,6 +36,7 @@ impl Client {
             let auth: SharedAuthProvider = Arc::new(ManagedChatGptAuth {
                 manager: self.manager.clone(),
                 tracker,
+                catalog_scope: None,
             });
             let client = ImagesClient::new(ImageTransport(self.transport.clone()), provider(), auth);
             let generation = generation.clone();

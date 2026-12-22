@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.13.1
+
+- Refresh the server model catalogue on startup and every five minutes, outside generation requests. Long and Fast validate against the same snapshot as the default model endpoints. A failed refresh retains the last valid account- and client-version-scoped catalogue, including across Linux restarts.
+- Raise the upstream catalogue response limit from 1 MiB to 16 MiB. Configure it with `CODEX_WRAPPER_CATALOG_MAX_BYTES` (maximum 64 MiB). Catalogue fetches time out after 30 seconds; generation and image limits are unchanged.
+- Keep the Codex dependency and default catalogue client version at 0.177.4; no model aliases or capability overrides changed.
+
 ## 1.13.0
 
 - Upgrade the pinned Codex crates and default catalogue client version to stable 0.177.4. Refresh the lockfile against that source; the upstream websocket fork revisions are unchanged.
