@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::Result;
 use anyhow::bail;
@@ -55,7 +55,7 @@ const CHATGPT_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(900);
 const DEFAULT_MODEL_CATALOG_BYTES: usize = 16 * 1024 * 1024;
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(30);
-const CATALOG_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
+const CATALOG_MAX_AGE: Duration = Duration::from_secs(4 * 60 * 60);
 
 pub(crate) fn catalog_byte_limit() -> Result<usize> {
     match std::env::var("CODEX_WRAPPER_CATALOG_MAX_BYTES") {
@@ -529,6 +529,7 @@ impl Client {
         req.model = crate::models::wire_model(&req.model).to_string();
         let selections = crate::models::ModelSelections::parse(&req.model_options)
             .map_err(UpstreamError::invalid_model_options)?;
+        self.trigger_catalogue_refresh();
         let mut validated_scope = None;
         if selections.needs_catalogue() {
             if self.catalogue.is_some() {
@@ -615,28 +616,47 @@ impl Client {
         Ok((scope, models))
     }
 
-    /// Run one refresh at a time; requests only ever read the last good snapshot.
-    pub(crate) async fn refresh_catalogue_loop(self) {
+    /// Catalogue readers can bootstrap a missing snapshot, but do not refresh a
+    /// stale one. That happens on model turns, not on model-picker polling.
+    pub(crate) fn models_for_picker(&self) -> Result<Arc<Vec<Value>>, UpstreamError> {
+        let cached = self.cached_models().map(|(_, models)| models);
+        if cached.is_err() {
+            self.trigger_catalogue_refresh();
+        }
+        cached
+    }
+
+    /// Schedule a refresh without holding up generation or discarding stale data.
+    fn trigger_catalogue_refresh(&self) {
         let Some(cache) = &self.catalogue else { return };
-        cache.restore().await;
-        let mut interval = tokio::time::interval(CATALOG_REFRESH_INTERVAL);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            interval.tick().await;
-            let result = tokio::time::timeout(CATALOG_TIMEOUT, async {
-                let auth = crate::auth::current_auth(&self.manager).await?;
-                let scope = catalog_scope(&auth)
-                    .ok_or_else(|| anyhow::anyhow!("No subscription account identity"))?;
-                let models = self
-                    .fetch_models(crate::DEFAULT_CLIENT_VERSION, Some(scope.clone()))
-                    .await?;
-                Ok::<_, anyhow::Error>((scope, models))
-            })
-            .await;
-            match result {
-                Ok(Ok((scope, models))) => {
+        let Some(scope) = self.manager.auth_cached().as_ref().and_then(catalog_scope) else {
+            return;
+        };
+        let version = crate::DEFAULT_CLIENT_VERSION;
+        if cache.is_fresh(&scope, version, SystemTime::now(), CATALOG_MAX_AGE) {
+            return;
+        }
+        let Some(permit) = cache.try_refresh(tokio::time::Instant::now()) else {
+            return;
+        };
+        let client = self.clone();
+        let cache = cache.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            // Another refresh may have completed between the initial check and
+            // acquiring the permit.
+            if cache.is_fresh(&scope, version, SystemTime::now(), CATALOG_MAX_AGE) {
+                return;
+            }
+            match tokio::time::timeout(
+                CATALOG_TIMEOUT,
+                client.fetch_models(version, Some(scope.clone())),
+            )
+            .await
+            {
+                Ok(Ok(models)) => {
                     if cache
-                        .publish(scope, crate::DEFAULT_CLIENT_VERSION.to_string(), models)
+                        .publish(scope, version.to_string(), models)
                         .await
                         .is_err()
                     {
@@ -646,7 +666,7 @@ impl Client {
                 // Do not log upstream bodies, catalogue metadata or credentials.
                 _ => eprintln!("Model catalogue refresh failed; retaining last valid snapshot"),
             }
-        }
+        });
     }
 
     /// Direct diagnostic catalogue request, preserving explicit client version probes.

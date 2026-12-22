@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.13.2
+
+- Replace periodic catalogue polling with a background refresh triggered by model turns when the snapshot is at least four hours old or missing. Model-list reads can bootstrap a missing snapshot. Preserve snapshot age across restarts and coalesce concurrent refreshes.
+
 ## 1.13.1
 
 - Refresh the server model catalogue on startup and every five minutes, outside generation requests. Long and Fast validate against the same snapshot as the default model endpoints. A failed refresh retains the last valid account- and client-version-scoped catalogue, including across Linux restarts.

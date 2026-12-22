@@ -4,12 +4,15 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::time::Instant;
 
+const REFRESH_RETRY_DELAY: Duration = Duration::from_secs(60);
 const SCHEMA: u32 = 1;
 const MAX_BYTES: usize = 512 * 1024;
 const MAX_MODELS: usize = 512;
@@ -21,12 +24,14 @@ pub(crate) struct CatalogCache {
     // Serialize disk changes (including restore). The owned guard goes into the
     // blocking task so request cancellation cannot let a write be overtaken.
     disk: Arc<Mutex<()>>,
+    refresh: Arc<Mutex<Option<Instant>>>,
 }
 
 struct Snapshot {
     account: String,
     version: String,
     models: Arc<Vec<Value>>,
+    refreshed_at: Option<SystemTime>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -36,6 +41,8 @@ struct StoredSnapshot {
     account: String,
     version: String,
     models: Vec<Value>,
+    #[serde(default)]
+    refreshed_at: Option<SystemTime>,
 }
 
 impl From<StoredSnapshot> for Snapshot {
@@ -44,6 +51,7 @@ impl From<StoredSnapshot> for Snapshot {
             account: stored.account,
             version: stored.version,
             models: Arc::new(stored.models),
+            refreshed_at: stored.refreshed_at,
         }
     }
 }
@@ -55,6 +63,7 @@ impl CatalogCache {
             path,
             current: Arc::default(),
             disk: Arc::default(),
+            refresh: Arc::default(),
         }
     }
 
@@ -81,6 +90,34 @@ impl CatalogCache {
             .then(|| Arc::clone(&snapshot.models))
     }
 
+    pub(crate) fn is_fresh(
+        &self,
+        account: &str,
+        version: &str,
+        now: SystemTime,
+        max_age: Duration,
+    ) -> bool {
+        let current = self.current.read().expect("catalogue lock");
+        current.as_ref().is_some_and(|snapshot| {
+            snapshot.account == account
+                && snapshot.version == version
+                && snapshot
+                    .refreshed_at
+                    .and_then(|time| now.duration_since(time).ok())
+                    .is_some_and(|age| age < max_age)
+        })
+    }
+
+    /// Coalesce concurrent triggers and avoid retrying a failed request on every turn.
+    pub(crate) fn try_refresh(&self, now: Instant) -> Option<OwnedMutexGuard<Option<Instant>>> {
+        let mut guard = self.refresh.clone().try_lock_owned().ok()?;
+        if guard.is_some_and(|last| now.saturating_duration_since(last) < REFRESH_RETRY_DELAY) {
+            return None;
+        }
+        *guard = Some(now);
+        Some(guard)
+    }
+
     /// `account` is a non-secret account/plan scope, never an auth token.
     /// Invalid snapshots change neither memory nor disk. A storage error is
     /// returned to the caller but leaves the new valid snapshot in memory.
@@ -101,6 +138,7 @@ impl CatalogCache {
                 account,
                 version,
                 models: project_models(models)?,
+                refreshed_at: Some(SystemTime::now()),
             };
             let bytes = serde_json::to_vec(&snapshot).context("encode catalogue cache")?;
             ensure!(
@@ -421,6 +459,67 @@ mod tests {
             reopened.get("account", "1.2.3").unwrap()[0]["slug"],
             "recovered"
         );
+    }
+
+    #[tokio::test]
+    async fn refresh_age_survives_restart_and_legacy_snapshots_stay_usable() {
+        let home = TempHome::new();
+        let path = home.snapshot();
+        let version = "1.2.3";
+        let max_age = Duration::from_secs(4 * 60 * 60);
+        write_snapshot(
+            &path,
+            &serde_json::to_vec(&json!({
+                "schema": SCHEMA, "account": "account", "version": version,
+                "models": [{"slug": "legacy"}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let cache = CatalogCache::new(path.clone());
+        cache.restore().await;
+        assert!(cache.get("account", version).is_some());
+        assert!(!cache.is_fresh("account", version, SystemTime::now(), max_age));
+        cache
+            .publish(
+                "account".into(),
+                version.into(),
+                vec![json!({"slug":"new"})],
+            )
+            .await
+            .unwrap();
+        let reopened = CatalogCache::new(path);
+        reopened.restore().await;
+        let refreshed = reopened
+            .current
+            .read()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .refreshed_at
+            .unwrap();
+        assert!(reopened.is_fresh(
+            "account",
+            version,
+            refreshed + max_age - Duration::from_secs(1),
+            max_age
+        ));
+        assert!(!reopened.is_fresh("account", version, refreshed + max_age, max_age));
+        assert!(!reopened.is_fresh("other-account", version, refreshed, max_age));
+        assert!(!reopened.is_fresh("account", "other-version", refreshed, max_age));
+        assert!(reopened.get("account", version).is_some());
+    }
+
+    #[test]
+    fn refresh_is_single_flight_and_repeated_failures_are_throttled() {
+        let home = TempHome::new();
+        let cache = CatalogCache::new(home.snapshot());
+        let now = Instant::now();
+        let permit = cache.try_refresh(now).unwrap();
+        assert!(cache.try_refresh(now + REFRESH_RETRY_DELAY).is_none());
+        drop(permit);
+        assert!(cache.try_refresh(now).is_none());
+        assert!(cache.try_refresh(now + REFRESH_RETRY_DELAY).is_some());
     }
 
     #[tokio::test]

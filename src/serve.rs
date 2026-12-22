@@ -156,13 +156,13 @@ pub async fn run(config: ServeConfig) -> Result<()> {
     let catalogue = Arc::new(crate::catalog_cache::CatalogCache::new(
         auth::home()?.join("model-catalogue-v1.json"),
     ));
+    catalogue.restore().await;
     let client = Client::with_auth_health(
         manager.clone(),
         auth_health.clone(),
         catalogue,
         crate::client::catalog_byte_limit()?,
     );
-    let _catalogue_refresh = tokio::spawn(client.clone().refresh_catalogue_loop());
     let state = AppState {
         client,
         manager,
@@ -394,7 +394,7 @@ async fn models(
         return unauthorized();
     }
     let models = if query.client_version == crate::DEFAULT_CLIENT_VERSION {
-        state.client.cached_models().map(|(_, models)| models)
+        state.client.models_for_picker()
     } else {
         state
             .client
@@ -442,8 +442,8 @@ async fn openai_models(
     if state.keys.authenticate(&headers).is_none() {
         return unauthorized();
     }
-    match state.client.cached_models() {
-        Ok((_, models)) => Json(crate::models::openai_list(&models)).into_response(),
+    match state.client.models_for_picker() {
+        Ok(models) => Json(crate::models::openai_list(&models)).into_response(),
         Err(err) => upstream_error(&err),
     }
 }

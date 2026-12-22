@@ -241,9 +241,11 @@ GPT-6.3 Astra, the authenticated catalogue has reported 272,000 for Standard and
 options can be combined. Unknown option keys/values and unsupported Fast/Long
 selections are rejected with HTTP 400 before the turn starts. Explicit Fast/Long
 are checked against the server's last valid authenticated catalogue at its default
-client version. The server refreshes it at startup and every five minutes without
-waiting in generation requests. Failed refreshes preserve the cached catalogue;
-Linux restores the account-scoped snapshot from `CODEX_WRAPPER_HOME` on restart.
+client version. A model turn schedules an asynchronous refresh if the snapshot
+is missing or at least four hours old. Idle servers do not poll. The default
+model endpoints can also bootstrap a missing snapshot, but do not refresh an
+existing one on their own. Failed refreshes preserve the cached catalogue;
+Linux restores the account-scoped snapshot and its age from `CODEX_WRAPPER_HOME`.
 Before the first successful load, explicit Fast/Long and the default model endpoints
 report that the catalogue is unavailable. Requests without options and legacy
 `:long` IDs do not require a catalogue. Explicit non-default client-version probes
